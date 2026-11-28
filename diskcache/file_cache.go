@@ -10,24 +10,41 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/spf13/afero"
+)
+
+// lockShards is the fixed size of the segmented lock table. Bounding the
+// table keeps its memory footprint constant instead of growing one mutex
+// per cache key for the lifetime of the process.
+const lockShards = 64
+
+const (
+	// renameMaxAttempts bounds the retries when an atomic rename fails
+	// because the destination is still open by a reader (Windows).
+	renameMaxAttempts = 10
+	renameRetryDelay  = 5 * time.Millisecond
 )
 
 type FileCache struct {
 	fs afero.Fs
 
-	// granular locks
-	scopedLocks struct {
-		sync.Mutex
-		sync.Once
-		locks map[string]sync.Locker
-	}
+	// segmented per-key locks: keys hash onto a fixed set of mutexes, so the
+	// lock table no longer grows with the number of cached files. Distinct
+	// keys landing on the same shard briefly contend with each other.
+	locks [lockShards]sync.Mutex
+
+	// isRenameRetryable reports whether a failed rename is worth retrying.
+	// It is a field so the platform-specific behaviour can be overridden
+	// in tests.
+	isRenameRetryable func(error) bool
 }
 
 func New(fs afero.Fs, root string) *FileCache {
 	return &FileCache{
-		fs: afero.NewBasePathFs(fs, root),
+		fs:                afero.NewBasePathFs(fs, root),
+		isRenameRetryable: isRenameRetryableError,
 	}
 }
 
@@ -41,14 +58,49 @@ func (f *FileCache) Store(_ context.Context, key string, value []byte) error {
 		return err
 	}
 
-	if err := afero.WriteFile(f.fs, fileName, value, 0700); err != nil {
+	tmp, err := afero.TempFile(f.fs, filepath.Dir(fileName), "."+filepath.Base(fileName)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = f.fs.Remove(tmpName)
+	}
+
+	if _, err := tmp.Write(value); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = f.fs.Remove(tmpName)
 		return err
 	}
 
-	return nil
+	// Publish the complete file atomically: readers only ever observe the
+	// old file or the fully written new one, never a truncated in-between
+	// state. On Windows a rename can fail while the destination is held
+	// open by a reader; retry briefly and otherwise keep the existing file.
+	for attempt := 0; ; attempt++ {
+		err = f.fs.Rename(tmpName, fileName)
+		if err == nil {
+			return nil
+		}
+		if attempt >= renameMaxAttempts || !f.isRenameRetryable(err) {
+			_ = f.fs.Remove(tmpName)
+			return fmt.Errorf("rename cache file %q: %w", fileName, err)
+		}
+		time.Sleep(renameRetryDelay)
+	}
 }
 
 func (f *FileCache) Load(_ context.Context, key string) (value []byte, exist bool, err error) {
+	// No lock is needed: Store only publishes files through an atomic
+	// rename, so opening the path always yields a complete file.
 	r, ok, err := f.open(key)
 	if err != nil || !ok {
 		return nil, ok, err
@@ -87,19 +139,15 @@ func (f *FileCache) open(key string) (afero.File, bool, error) {
 	return file, true, nil
 }
 
-// getScopedLocks pull lock from the map if found or create a new one
-func (f *FileCache) getScopedLocks(key string) (lock sync.Locker) {
-	f.scopedLocks.Do(func() { f.scopedLocks.locks = map[string]sync.Locker{} })
+// getScopedLocks returns the fixed-shard mutex guarding a key.
+func (f *FileCache) getScopedLocks(key string) *sync.Mutex {
+	return &f.locks[f.lockShard(key)]
+}
 
-	f.scopedLocks.Lock()
-	lock, ok := f.scopedLocks.locks[key]
-	if !ok {
-		lock = &sync.Mutex{}
-		f.scopedLocks.locks[key] = lock
-	}
-	f.scopedLocks.Unlock()
-
-	return lock
+func (f *FileCache) lockShard(key string) byte {
+	hasher := sha1.New()
+	_, _ = hasher.Write([]byte(key))
+	return hasher.Sum(nil)[0] % lockShards
 }
 
 func (f *FileCache) getFileName(key string) string {
