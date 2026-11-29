@@ -169,7 +169,15 @@ func tusHeadHandler(cache UploadCache) handleFunc {
 			return http.StatusNotFound, err
 		}
 
-		w.Header().Set("Upload-Offset", strconv.FormatInt(file.Size, 10))
+		// Prefer the offset acknowledged by the writer, which is updated under
+		// the upload lock. Clamp it to the bytes actually on disk so a stale or
+		// overshot cache entry can never advertise an offset the file does not
+		// have and make a client skip data on resume.
+		uploadOffset := file.Size
+		if cachedOffset, err := cache.GetOffset(file.RealPath()); err == nil && cachedOffset < uploadOffset {
+			uploadOffset = cachedOffset
+		}
+		w.Header().Set("Upload-Offset", strconv.FormatInt(uploadOffset, 10))
 		w.Header().Set("Upload-Length", strconv.FormatInt(uploadLength, 10))
 
 		return http.StatusOK, nil
@@ -227,9 +235,48 @@ func tusPatchUpload(w http.ResponseWriter, r *http.Request, d *data, cache Uploa
 		return http.StatusBadRequest, fmt.Errorf("upload offset %d exceeds declared length %d", uploadOffset, uploadLength)
 	}
 
+	// Only one writer may advance a given upload at a time. Two PATCHes that
+	// both observed the same size and offset would otherwise append the same
+	// bytes twice and grow the file past Upload-Length. The lock is scoped to
+	// this path, so uploads of different files never queue behind each other.
+	if !cache.TryLock(file.RealPath()) {
+		return http.StatusConflict, fmt.Errorf("an upload for %s is already in progress", file.RealPath())
+	}
+	defer cache.Unlock(file.RealPath())
+
 	// Prevent the upload from being evicted during the transfer
 	stop := keepUploadActive(cache, file.RealPath())
 	defer stop()
+
+	// Everything above was read before the lock was taken; re-check both the
+	// cached offset and the bytes on disk while holding the lock so a writer
+	// that finished concurrently cannot be overwritten by a stale PATCH.
+	currentOffset, err := cache.GetOffset(file.RealPath())
+	if err != nil {
+		return http.StatusNotFound, err
+	}
+	if currentOffset != uploadOffset {
+		return http.StatusConflict, fmt.Errorf(
+			"%s upload offset doesn't match the current offset: %d",
+			file.RealPath(),
+			currentOffset,
+		)
+	}
+
+	file, err = files.NewFileInfo(&files.FileOptions{
+		Fs:         d.user.Fs,
+		Path:       r.URL.Path,
+		Modify:     d.user.Perm.Modify,
+		Expand:     false,
+		ReadHeader: d.server.TypeDetectionByHeader,
+		Checker:    d,
+	})
+	switch {
+	case errors.Is(err, afero.ErrFileNotFound):
+		return http.StatusNotFound, nil
+	case err != nil:
+		return errToStatus(err), err
+	}
 
 	switch {
 	case file.IsDir:
@@ -283,6 +330,11 @@ func tusPatchUpload(w http.ResponseWriter, r *http.Request, d *data, cache Uploa
 	}
 
 	newOffset := uploadOffset + bytesWritten
+	// Advance the cached offset only after the bytes are synced, while still
+	// holding the lock. The next PATCH is checked against this value, and HEAD
+	// clamps it to the real file size, so an advertised offset never leads the
+	// data on disk.
+	cache.SetOffset(file.RealPath(), newOffset)
 	w.Header().Set("Upload-Offset", strconv.FormatInt(newOffset, 10))
 
 	if newOffset >= uploadLength {

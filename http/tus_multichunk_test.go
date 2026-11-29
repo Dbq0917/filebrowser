@@ -52,6 +52,7 @@ type tusTestFixture struct {
 	client *http.Client
 	token  string
 	scope  string
+	cache  UploadCache
 }
 
 func newTusTestFixture(t *testing.T) *tusTestFixture {
@@ -76,6 +77,7 @@ func newTusTestFixture(t *testing.T) *tusTestFixture {
 		client: srv.Client(),
 		token:  signToken(t, perm, key),
 		scope:  userScope,
+		cache:  cache,
 	}
 }
 
