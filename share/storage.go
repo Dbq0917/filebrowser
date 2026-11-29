@@ -16,6 +16,7 @@ type StorageBackend interface {
 	Save(s *Link) error
 	Delete(hash string) error
 	DeleteWithPathPrefix(path string, userID uint) error
+	RenameWithPathPrefix(oldPath, newPath string, userID uint, move ...func() error) error
 }
 
 // Storage is a storage.
@@ -122,4 +123,12 @@ func (s *Storage) Delete(hash string) error {
 
 func (s *Storage) DeleteWithPathPrefix(path string, userID uint) error {
 	return s.back.DeleteWithPathPrefix(path, userID)
+}
+
+// RenameWithPathPrefix moves a share path and all of its descendants to a new
+// prefix. When move is provided, the backend invokes it inside the same
+// storage transaction before committing, allowing the filesystem rename and
+// the share updates to fail together.
+func (s *Storage) RenameWithPathPrefix(oldPath, newPath string, userID uint, move ...func() error) error {
+	return s.back.RenameWithPathPrefix(oldPath, newPath, userID, move...)
 }

@@ -1,6 +1,7 @@
 package bolt
 
 import (
+	"errors"
 	"os"
 	"sort"
 	"testing"
@@ -96,7 +97,7 @@ func TestDeleteWithPathPrefixTrailingSlash(t *testing.T) {
 		{Hash: "u1-a", Path: "/a", UserID: 1},
 		{Hash: "u1-a-child", Path: "/a/child.txt", UserID: 1},
 		{Hash: "u1-abc", Path: "/abc", UserID: 1}, // sibling sharing a byte prefix
-		{Hash: "u2-a", Path: "/a", UserID: 2},      // other user, must remain
+		{Hash: "u2-a", Path: "/a", UserID: 2},     // other user, must remain
 	}
 	for _, l := range links {
 		if err := s.Save(l); err != nil {
@@ -131,5 +132,105 @@ func TestDeleteWithPathPrefixNoMatch(t *testing.T) {
 	// must be treated as a no-op rather than surfaced as an error.
 	if err := s.DeleteWithPathPrefix("/a", 1); err != nil {
 		t.Fatalf("DeleteWithPathPrefix on empty store returned error: %v", err)
+	}
+}
+
+func TestRenameWithPathPrefix(t *testing.T) {
+	t.Parallel()
+
+	s := newTestShareBackend(t)
+
+	links := []*share.Link{
+		{Hash: "u1-a", Path: "/a", UserID: 1},
+		{Hash: "u1-a-child", Path: "/a/child.txt", UserID: 1},
+		{Hash: "u1-a-grandchild", Path: "/a/child/deep.txt", UserID: 1},
+		{Hash: "u1-abc", Path: "/abc", UserID: 1}, // not a descendant of /a
+		{Hash: "u1-other", Path: "/other", UserID: 1},
+		{Hash: "u2-a", Path: "/a", UserID: 2},
+		{Hash: "u2-a-child", Path: "/a/child.txt", UserID: 2},
+	}
+	for _, l := range links {
+		if err := s.Save(l); err != nil {
+			t.Fatalf("failed to save link %s: %v", l.Hash, err)
+		}
+	}
+
+	if err := s.RenameWithPathPrefix("/a/", "/renamed", 1); err != nil {
+		t.Fatalf("RenameWithPathPrefix returned error: %v", err)
+	}
+
+	want := map[string]struct {
+		path   string
+		userID uint
+	}{
+		"u1-a":            {path: "/renamed", userID: 1},
+		"u1-a-child":      {path: "/renamed/child.txt", userID: 1},
+		"u1-a-grandchild": {path: "/renamed/child/deep.txt", userID: 1},
+		"u1-abc":          {path: "/abc", userID: 1},
+		"u1-other":        {path: "/other", userID: 1},
+		"u2-a":            {path: "/a", userID: 2},
+		"u2-a-child":      {path: "/a/child.txt", userID: 2},
+	}
+
+	for hash, expected := range want {
+		got, err := s.GetByHash(hash)
+		if err != nil {
+			t.Fatalf("GetByHash(%q) returned error: %v", hash, err)
+		}
+		if got.Path != expected.path || got.UserID != expected.userID {
+			t.Errorf("share %s = path %q user %d, want path %q user %d",
+				hash, got.Path, got.UserID, expected.path, expected.userID)
+		}
+	}
+}
+
+func TestRenameWithPathPrefixMoveFailureRollsBack(t *testing.T) {
+	t.Parallel()
+
+	s := newTestShareBackend(t)
+
+	links := []*share.Link{
+		{Hash: "exact", Path: "/a", UserID: 1},
+		{Hash: "child", Path: "/a/child.txt", UserID: 1},
+	}
+	for _, l := range links {
+		if err := s.Save(l); err != nil {
+			t.Fatalf("failed to save link %s: %v", l.Hash, err)
+		}
+	}
+
+	moveErr := errors.New("filesystem rename failed")
+	err := s.RenameWithPathPrefix("/a", "/b", 1, func() error {
+		return moveErr
+	})
+	if !errors.Is(err, moveErr) {
+		t.Fatalf("RenameWithPathPrefix error = %v, want %v", err, moveErr)
+	}
+
+	for _, l := range links {
+		got, err := s.GetByHash(l.Hash)
+		if err != nil {
+			t.Fatalf("GetByHash(%q) returned error: %v", l.Hash, err)
+		}
+		if got.Path != l.Path {
+			t.Errorf("share %s path = %q after failed move, want %q", l.Hash, got.Path, l.Path)
+		}
+	}
+}
+
+func TestRenameWithPathPrefixNoMatchStillMoves(t *testing.T) {
+	t.Parallel()
+
+	s := newTestShareBackend(t)
+	moved := false
+
+	if err := s.RenameWithPathPrefix("/missing", "/renamed", 1, func() error {
+		moved = true
+		return nil
+	}); err != nil {
+		t.Fatalf("RenameWithPathPrefix returned error: %v", err)
+	}
+	if !moved {
+		t.Fatal("filesystem move was not called when no shares matched")
 	}
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/filebrowser/filebrowser/v2/diskcache"
 	"github.com/filebrowser/filebrowser/v2/settings"
+	"github.com/filebrowser/filebrowser/v2/share"
 	"github.com/filebrowser/filebrowser/v2/storage"
 	"github.com/filebrowser/filebrowser/v2/storage/bolt"
 	"github.com/filebrowser/filebrowser/v2/users"
@@ -100,6 +101,114 @@ func TestResourceCopyDoesNotDereferenceEscapingSymlink(t *testing.T) {
 			t.Fatalf("VULNERABLE: out-of-scope content landed in scope at %s: %q", leaked, string(data))
 		}
 	})
+}
+
+func TestResourceRenameMovesSharePaths(t *testing.T) {
+	root := t.TempDir()
+	userScope := filepath.Join(root, "user")
+	if err := os.MkdirAll(filepath.Join(userScope, "a", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userScope, "a", "file.txt"), []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	key := []byte("test-signing-key")
+	perm := users.Permissions{Download: true, Rename: true, Share: true}
+	st := scopedUserStorage(t, userScope, perm, key)
+
+	links := []*share.Link{
+		{Hash: "dir", Path: "/a", UserID: 1},
+		{Hash: "file", Path: "/a/file.txt", UserID: 1},
+		{Hash: "sibling", Path: "/abc", UserID: 1},
+	}
+	for _, link := range links {
+		if err := st.Share.Save(link); err != nil {
+			t.Fatalf("failed to save share %s: %v", link.Hash, err)
+		}
+	}
+
+	signed := signToken(t, perm, key)
+	req, _ := http.NewRequest(http.MethodPatch, "/a?action=rename&destination=/b", http.NoBody)
+	req.Header.Set("X-Auth", signed)
+	rec := httptest.NewRecorder()
+	handle(resourcePatchHandler(diskcache.NewNoOp()), "", st, &settings.Server{}).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rename status = %d, body=%q", rec.Code, rec.Body.String())
+	}
+
+	for hash, wantPath := range map[string]string{
+		"dir":     "/b",
+		"file":    "/b/file.txt",
+		"sibling": "/abc",
+	} {
+		link, err := st.Share.GetByHash(hash)
+		if err != nil {
+			t.Fatalf("failed to load share %s: %v", hash, err)
+		}
+		if link.Path != wantPath {
+			t.Errorf("share %s path = %q, want %q", hash, link.Path, wantPath)
+		}
+	}
+
+	// Recreate the old path. The existing share hash must still resolve to the
+	// renamed file rather than exposing content later placed at the old path.
+	if err := os.MkdirAll(filepath.Join(userScope, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userScope, "a", "file.txt"), []byte("attacker"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	publicReq := newHTTPRequest(t, func(r *http.Request) { r.URL.Path = "file" })
+	publicRec := httptest.NewRecorder()
+	handle(publicDlHandler, "", st, &settings.Server{}).ServeHTTP(publicRec, publicReq)
+	if publicRec.Code != http.StatusOK {
+		t.Fatalf("public download status = %d, body=%q", publicRec.Code, publicRec.Body.String())
+	}
+	if got := publicRec.Body.String(); got != "original" {
+		t.Fatalf("public download body = %q, want %q", got, "original")
+	}
+}
+
+func TestResourceRenameFailureKeepsSharePaths(t *testing.T) {
+	root := t.TempDir()
+	userScope := filepath.Join(root, "user")
+	if err := os.MkdirAll(filepath.Join(userScope, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	key := []byte("test-signing-key")
+	perm := users.Permissions{Download: true, Rename: true, Share: true}
+	st := scopedUserStorage(t, userScope, perm, key)
+
+	link := &share.Link{Hash: "dir", Path: "/a", UserID: 1}
+	if err := st.Share.Save(link); err != nil {
+		t.Fatalf("failed to save share: %v", err)
+	}
+
+	// A read-only filesystem makes both the rename and its copy fallback fail.
+	st.Users = &customFSUser{
+		Store: st.Users,
+		fs:    afero.NewReadOnlyFs(afero.NewBasePathFs(afero.NewOsFs(), userScope)),
+	}
+
+	signed := signToken(t, perm, key)
+	req, _ := http.NewRequest(http.MethodPatch, "/a?action=rename&destination=/b", http.NoBody)
+	req.Header.Set("X-Auth", signed)
+	rec := httptest.NewRecorder()
+	handle(resourcePatchHandler(diskcache.NewNoOp()), "", st, &settings.Server{}).ServeHTTP(rec, req)
+	if rec.Code == http.StatusOK {
+		t.Fatalf("rename unexpectedly succeeded: body=%q", rec.Body.String())
+	}
+
+	got, err := st.Share.GetByHash("dir")
+	if err != nil {
+		t.Fatalf("failed to load share: %v", err)
+	}
+	if got.Path != "/a" {
+		t.Fatalf("share path = %q after failed rename, want /a", got.Path)
+	}
 }
 
 func signToken(t *testing.T, perm users.Permissions, key []byte) string {

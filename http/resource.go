@@ -420,7 +420,23 @@ func patchAction(ctx context.Context, action, src, dst string, d *data, fileCach
 			return err
 		}
 
-		return fileutils.MoveFile(d.user.Fs, src, dst, d.settings.FileMode, d.settings.DirMode)
+		moved := false
+		err = d.store.Share.RenameWithPathPrefix(src, dst, d.user.ID, func() error {
+			moveErr := fileutils.MoveFile(d.user.Fs, src, dst, d.settings.FileMode, d.settings.DirMode)
+			moved = moveErr == nil
+			return moveErr
+		})
+		if err == nil || !moved {
+			return err
+		}
+
+		// The filesystem move succeeded but committing the share path updates
+		// failed. Move the resource back so the visible state is not half old
+		// and half new.
+		if rollbackErr := fileutils.MoveFile(d.user.Fs, dst, src, d.settings.FileMode, d.settings.DirMode); rollbackErr != nil {
+			return errors.Join(err, fmt.Errorf("failed to roll back resource rename: %w", rollbackErr))
+		}
+		return err
 	default:
 		return fmt.Errorf("unsupported action %s: %w", action, fberrors.ErrInvalidRequestParams)
 	}
