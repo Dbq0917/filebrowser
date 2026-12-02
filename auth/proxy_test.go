@@ -50,6 +50,11 @@ func (m *mockUserStore) SaveProvisioned(user *users.User, derivedScope bool) err
 
 func (m *mockUserStore) Delete(_ interface{}) error { return nil }
 func (m *mockUserStore) LastUpdate(_ uint) int64    { return 0 }
+func (m *mockUserStore) ReserveQuota(_ *users.User, _ int64) error {
+	return nil
+}
+func (m *mockUserStore) ReleaseQuota(_ *users.User, _ int64) error { return nil }
+func (m *mockUserStore) EnsureDiskUsage(_ *users.User) error       { return nil }
 
 func TestProxyAuthCreateUserRestrictsDefaults(t *testing.T) {
 	t.Parallel()

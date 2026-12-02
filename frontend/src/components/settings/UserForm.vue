@@ -37,6 +37,21 @@
       {{ t("settings.createUserHomeDirectory") }}
     </p>
 
+    <p v-if="!isDefault">
+      <label for="quota">{{ t("settings.quota") }}</label>
+      <input
+        class="input input--block"
+        type="number"
+        min="0"
+        :placeholder="t('settings.quotaHint')"
+        v-model.number="user.quota"
+        id="quota"
+      />
+      <span class="small" v-if="user.diskUsage !== undefined">
+        {{ t("settings.diskUsage") }}: {{ user.diskUsage }}
+      </span>
+    </p>
+
     <p>
       <label for="locale">{{ t("settings.language") }}</label>
       <languages

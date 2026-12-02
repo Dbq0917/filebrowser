@@ -4,6 +4,8 @@ interface IUser {
   password: string;
   scope: string;
   locale: string;
+  quota: number;
+  diskUsage: number;
   perm: Permissions;
   commands: string[];
   rules: IRule[];
@@ -25,6 +27,7 @@ interface IUserForm {
   password?: string;
   scope?: string;
   locale?: string;
+  quota?: number;
   perm?: Permissions;
   commands?: string[];
   rules?: IRule[];

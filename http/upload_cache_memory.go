@@ -37,6 +37,15 @@ type UploadCache interface {
 type memoryUploadEntry struct {
 	size   int64
 	remove func() error
+	// reserved counts the bytes already charged to the owner's quota for this
+	// upload, chunk by chunk. It is refunded when the upload is abandoned and
+	// its partial file is evicted.
+	reserved int64
+	// onExpire runs after the scoped removal when the TTL janitor evicts the
+	// entry. It receives the reserved byte count so the owner's quota can be
+	// refunded without a second map lookup, which would miss because the entry
+	// is already detached by the time eviction callbacks run.
+	onExpire func(reserved int64)
 }
 
 // memoryUploadCache is an upload cache for single replica deployments
@@ -53,10 +62,14 @@ func newMemoryUploadCache() *memoryUploadCache {
 			// os.Remove on the cached path, so an ancestor directory swapped for
 			// a symlink during the TTL window cannot redirect the delete outside
 			// the user's scope.
-			if remove := item.Value().remove; remove != nil {
+			entry := item.Value()
+			if remove := entry.remove; remove != nil {
 				if err := remove(); err != nil {
 					fmt.Printf("failed to delete incomplete upload file %q: %v\n", item.Key(), err)
 				}
+			}
+			if entry.onExpire != nil {
+				entry.onExpire(entry.reserved)
 			}
 		}
 	})
@@ -83,6 +96,64 @@ func (c *memoryUploadCache) GetLength(filePath string) (int64, error) {
 
 func (c *memoryUploadCache) Touch(filePath string) {
 	c.cache.Touch(filePath)
+}
+
+// AddReserved records delta additional bytes charged to the upload's quota
+// reservation. A negative delta shrinks the reservation (for example when an
+// upload completes below its declared length).
+func (c *memoryUploadCache) AddReserved(filePath string, delta int64) {
+	item := c.cache.Get(filePath)
+	if item == nil {
+		return
+	}
+	entry := item.Value()
+	entry.reserved += delta
+	c.cache.Set(filePath, entry, uploadCacheTTL)
+}
+
+// SetOnExpire attaches the quota-refund hook for an upload. Only the in-memory
+// cache supports it; the redis cache cannot run process-local eviction
+// callbacks, so its callers handle refunds through the explicit TUS DELETE.
+func (c *memoryUploadCache) SetOnExpire(filePath string, fn func(reserved int64)) {
+	item := c.cache.Get(filePath)
+	if item == nil {
+		return
+	}
+	entry := item.Value()
+	entry.onExpire = fn
+	c.cache.Set(filePath, entry, uploadCacheTTL)
+}
+
+// TakeReserved returns the bytes reserved for an upload and clears the entry,
+// so a refund happens at most once even if eviction races with completion.
+func (c *memoryUploadCache) TakeReserved(filePath string) int64 {
+	item := c.cache.Get(filePath)
+	if item == nil {
+		return 0
+	}
+	reserved := item.Value().reserved
+	c.cache.Delete(filePath)
+	return reserved
+}
+
+// expireNow runs the same expired-eviction path the background TTL janitor
+// would, without waiting out uploadCacheTTL. It is intended for tests that
+// need to assert the abandonment cleanup deterministically.
+func (c *memoryUploadCache) expireNow(filePath string) {
+	item := c.cache.Get(filePath)
+	if item == nil {
+		return
+	}
+	// Re-insert with an already-elapsed TTL, then let the janitor collect it.
+	entry := item.Value()
+	c.cache.Set(filePath, entry, time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c.cache.Get(filePath) == nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func (c *memoryUploadCache) Close() {

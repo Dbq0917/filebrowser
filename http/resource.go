@@ -107,6 +107,13 @@ func resourceDeleteHandler(fileCache FileCache) handleFunc {
 			return errToStatus(err), err
 		}
 
+		// Measure before removing so the usage counter can give every byte
+		// back, including whole directory trees.
+		removedSize, sizeErr := entrySize(d.user.Fs, r.URL.Path)
+		if sizeErr != nil {
+			return errToStatus(sizeErr), sizeErr
+		}
+
 		err = d.store.Share.DeleteWithPathPrefix(file.Path, d.user.ID)
 		if err != nil {
 			log.Printf("WARNING: Error(s) occurred while deleting associated shares with file: %s", err)
@@ -123,6 +130,10 @@ func resourceDeleteHandler(fileCache FileCache) handleFunc {
 		}, "delete", r.URL.Path, "", d.user)
 
 		if err != nil {
+			return errToStatus(err), err
+		}
+
+		if err = releaseQuota(d, removedSize); err != nil {
 			return errToStatus(err), err
 		}
 
@@ -168,10 +179,40 @@ func resourcePostHandler(fileCache FileCache) handleFunc {
 			}
 		}
 
+		if err = ensureDiskUsage(d); err != nil {
+			return errToStatus(err), err
+		}
+
+		// Reserve against the declared body length before any byte touches disk.
+		// Overwriting a file only needs the difference against its current size,
+		// which is refunded up front since the truncate below reclaims it.
+		var oldSize int64
+		if file != nil {
+			oldSize = file.Size
+		}
+		declared := r.ContentLength
+		if declared < 0 {
+			// Chunked transfer without a known length: settle against the real
+			// written size once the stream ends instead of guessing.
+			declared = 0
+		}
+		if err = reserveQuota(d, declared-oldSize); err != nil {
+			return errToStatus(err), err
+		}
+
 		err = d.RunHook(func() error {
 			info, writeErr := writeFile(d.user.Fs, r.URL.Path, r.Body, d.settings.FileMode, d.settings.DirMode)
 			if writeErr != nil {
 				return writeErr
+			}
+
+			// Reconcile the reservation with what actually landed on disk. This
+			// covers both unknown-length (chunked) uploads and bodies shorter than
+			// the declared Content-Length.
+			if settled := info.Size(); settled != declared {
+				if writeErr = releaseQuota(d, declared-settled); writeErr != nil {
+					return writeErr
+				}
 			}
 
 			etag := fmt.Sprintf(`"%x%x"`, info.ModTime().UnixNano(), info.Size())
@@ -181,6 +222,10 @@ func resourcePostHandler(fileCache FileCache) handleFunc {
 
 		if err != nil {
 			_ = d.user.Fs.RemoveAll(r.URL.Path)
+			// The write failed and any partial file is removed, so give back
+			// exactly what this request reserved (new bytes minus the refund for
+			// the overwritten file, which the truncate already reclaimed).
+			_ = releaseQuota(d, declared-oldSize)
 		}
 
 		return errToStatus(err), err
@@ -205,16 +250,44 @@ var resourcePutHandler = withUser(func(w http.ResponseWriter, r *http.Request, d
 		return http.StatusNotFound, nil
 	}
 
+	oldInfo, err := d.user.Fs.Stat(r.URL.Path)
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+	oldSize := oldInfo.Size()
+
+	if err = ensureDiskUsage(d); err != nil {
+		return errToStatus(err), err
+	}
+
+	declared := r.ContentLength
+	if declared < 0 {
+		declared = 0
+	}
+	if err = reserveQuota(d, declared-oldSize); err != nil {
+		return errToStatus(err), err
+	}
+
 	err = d.RunHook(func() error {
 		info, writeErr := writeFile(d.user.Fs, r.URL.Path, r.Body, d.settings.FileMode, d.settings.DirMode)
 		if writeErr != nil {
 			return writeErr
 		}
 
+		if settled := info.Size(); settled != declared {
+			if writeErr = releaseQuota(d, declared-settled); writeErr != nil {
+				return writeErr
+			}
+		}
+
 		etag := fmt.Sprintf(`"%x%x"`, info.ModTime().UnixNano(), info.Size())
 		w.Header().Set("ETag", etag)
 		return nil
 	}, "save", r.URL.Path, "", d.user)
+
+	if err != nil {
+		_ = releaseQuota(d, declared-oldSize)
+	}
 
 	return errToStatus(err), err
 })
@@ -394,7 +467,25 @@ func patchAction(ctx context.Context, action, src, dst string, d *data, fileCach
 			return fberrors.ErrPermissionDenied
 		}
 
-		return fileutils.Copy(d.user.Fs, src, dst, d.settings.FileMode, d.settings.DirMode)
+		if err := ensureDiskUsage(d); err != nil {
+			return err
+		}
+
+		// A copy duplicates every byte of the source tree, so the new tree's
+		// size has to be reserved before writing. Rename does not reserve: it
+		// only moves bytes the counter already accounts for.
+		copiedSize, err := entrySize(d.user.Fs, src)
+		if err != nil {
+			return err
+		}
+		if err = d.store.Users.ReserveQuota(d.user, copiedSize); err != nil {
+			return err
+		}
+		if err = fileutils.Copy(d.user.Fs, src, dst, d.settings.FileMode, d.settings.DirMode); err != nil {
+			_ = d.store.Users.ReleaseQuota(d.user, copiedSize)
+			return err
+		}
+		return nil
 	case "rename":
 		if !d.user.Perm.Rename {
 			return fberrors.ErrPermissionDenied

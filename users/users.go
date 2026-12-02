@@ -19,11 +19,16 @@ const (
 
 // User describes a user.
 type User struct {
-	ID                    uint          `storm:"id,increment" json:"id"`
-	Username              string        `storm:"unique" json:"username"`
-	Password              string        `json:"password"`
-	Scope                 string        `json:"scope"`
-	Locale                string        `json:"locale"`
+	ID       uint   `storm:"id,increment" json:"id"`
+	Username string `storm:"unique" json:"username"`
+	Password string `json:"password"`
+	Scope    string `json:"scope"`
+	Locale   string `json:"locale"`
+	// Quota limits the total number of bytes the user may keep inside its
+	// scope. A zero value means no limit. DiskUsage tracks the bytes currently
+	// accounted for and is persisted so a restart never resets the counter.
+	Quota                 int64         `json:"quota"`
+	DiskUsage             int64         `json:"diskUsage"`
 	LockPassword          bool          `json:"lockPassword"`
 	ViewMode              ViewMode      `json:"viewMode"`
 	SingleClick           bool          `json:"singleClick"`

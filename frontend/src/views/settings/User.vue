@@ -102,6 +102,8 @@ const fetchData = async () => {
         password: "",
         rules: [],
         lockPassword: false,
+        quota: 0,
+        diskUsage: 0,
         id: 0,
       };
     } else {

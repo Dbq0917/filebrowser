@@ -56,6 +56,29 @@ func keepUploadActive(cache UploadCache, filePath string) func() {
 	}
 }
 
+// refundChunk releases a chunk's reservation both against the user's quota
+// counter and the in-memory per-upload tracker, keeping the two in step on
+// every abort path. The redis cache has no reservation tracker, so only the
+// quota side runs there.
+func refundChunk(cache UploadCache, d *data, realPath string, bytes int64) {
+	if bytes <= 0 {
+		return
+	}
+	_ = d.store.Users.ReleaseQuota(d.user, bytes)
+	if memCache, ok := cache.(*memoryUploadCache); ok {
+		memCache.AddReserved(realPath, -bytes)
+	}
+}
+
+// trackReservation mirrors a successful quota charge in the per-upload
+// reservation bookkeeping of the in-memory cache, so an eviction can refund
+// exactly the bytes the chunks had reserved.
+func trackReservation(cache UploadCache, realPath string, bytes int64) {
+	if memCache, ok := cache.(*memoryUploadCache); ok {
+		memCache.AddReserved(realPath, bytes)
+	}
+}
+
 func tusPostHandler(cache UploadCache) handleFunc {
 	return withUser(func(w http.ResponseWriter, r *http.Request, d *data) (int, error) {
 		if !d.user.Perm.Create || !d.Check(r.URL.Path) {
@@ -109,6 +132,24 @@ func tusPostHandler(cache UploadCache) handleFunc {
 		}
 		defer openFile.Close()
 
+		if err = ensureDiskUsage(d); err != nil {
+			return errToStatus(err), err
+		}
+
+		// The open succeeded, so an override has truncated the old file away.
+		// Refund its bytes now; each PATCH chunk then reserves its own bytes
+		// before writing, so an aborted or shortened upload never leaves bytes
+		// charged to the user.
+		var oldSize int64
+		if fileFlags&os.O_TRUNC != 0 {
+			oldSize = file.Size
+		}
+		if oldSize > 0 {
+			if err = releaseQuota(d, oldSize); err != nil {
+				return errToStatus(err), err
+			}
+		}
+
 		file, err = files.NewFileInfo(&files.FileOptions{
 			Fs:         d.user.Fs,
 			Path:       r.URL.Path,
@@ -131,9 +172,21 @@ func tusPostHandler(cache UploadCache) handleFunc {
 		// The removal callback deletes an abandoned upload through the user's
 		// scoped filesystem, so eviction cannot follow a symlink out of scope.
 		uploadPath := r.URL.Path
+		realPath := file.RealPath()
+
 		cache.Register(file.RealPath(), uploadLength, func() error {
 			return d.user.Fs.Remove(uploadPath)
 		})
+		// Eviction means the upload was abandoned: hand back every byte its
+		// chunks reserved. The reserved count is delivered with the entry
+		// because it is already detached from the cache when eviction runs.
+		if memCache, ok := cache.(*memoryUploadCache); ok {
+			memCache.SetOnExpire(realPath, func(reserved int64) {
+				if reserved > 0 {
+					_ = d.store.Users.ReleaseQuota(d.user, reserved)
+				}
+			})
+		}
 
 		basePath := "/" + strings.Trim(strings.TrimSpace(d.server.BaseURL), "/")
 		if basePath == "/" {
@@ -242,14 +295,33 @@ func tusPatchUpload(w http.ResponseWriter, r *http.Request, d *data, cache Uploa
 		)
 	}
 
+	// Reserve this chunk's bytes against the quota before touching disk. The
+	// per-user lock inside ReserveQuota serializes concurrent chunks/uploads,
+	// so two simultaneous uploads can never both pass the same free-space
+	// check and overcommit.
+	remaining := uploadLength - uploadOffset
+	chunkSize := r.ContentLength
+	if chunkSize <= 0 || chunkSize > remaining {
+		// The client did not advertise a body length, or advertised more than
+		// the upload still accepts: never reserve beyond the declared total.
+		chunkSize = remaining
+	}
+	if err = d.store.Users.ReserveQuota(d.user, chunkSize); err != nil {
+		return errToStatus(err), err
+	}
+	reservedChunk := chunkSize
+	trackReservation(cache, file.RealPath(), chunkSize)
+
 	openFile, err := d.user.Fs.OpenFile(r.URL.Path, os.O_WRONLY|os.O_APPEND, d.settings.FileMode)
 	if err != nil {
+		refundChunk(cache, d, file.RealPath(), reservedChunk)
 		return http.StatusInternalServerError, fmt.Errorf("could not open file: %w", err)
 	}
 	defer openFile.Close()
 
 	_, err = openFile.Seek(uploadOffset, 0)
 	if err != nil {
+		refundChunk(cache, d, file.RealPath(), reservedChunk)
 		return http.StatusInternalServerError, fmt.Errorf("could not seek file: %w", err)
 	}
 
@@ -262,9 +334,9 @@ func tusPatchUpload(w http.ResponseWriter, r *http.Request, d *data, cache Uploa
 	// lets an over-length body be detected and rejected. Without this bound a
 	// PATCH could stream arbitrary data to disk regardless of the length the
 	// client declared when the upload was created.
-	remaining := uploadLength - uploadOffset
 	bytesWritten, err := io.Copy(openFile, io.LimitReader(r.Body, remaining+1))
 	if err != nil {
+		refundChunk(cache, d, file.RealPath(), reservedChunk)
 		return http.StatusInternalServerError, fmt.Errorf("could not write to file: %w", err)
 	}
 	if bytesWritten > remaining {
@@ -273,19 +345,33 @@ func tusPatchUpload(w http.ResponseWriter, r *http.Request, d *data, cache Uploa
 		if truncErr := openFile.Truncate(uploadOffset); truncErr != nil {
 			return http.StatusInternalServerError, fmt.Errorf("could not truncate file: %w", truncErr)
 		}
+		refundChunk(cache, d, file.RealPath(), reservedChunk)
 		return http.StatusRequestEntityTooLarge, fmt.Errorf("upload exceeds declared length of %d bytes", uploadLength)
 	}
 
 	// Sync the file to ensure all data is written to storage
 	// to prevent file corruption.
 	if err := openFile.Sync(); err != nil {
+		refundChunk(cache, d, file.RealPath(), reservedChunk)
 		return http.StatusInternalServerError, fmt.Errorf("could not sync file: %w", err)
+	}
+
+	// The client may end the stream early (declared a bigger chunk than it
+	// sent). Refund the gap so usage tracks bytes really on disk rather than
+	// the optimistic reservation.
+	if bytesWritten < reservedChunk {
+		refundChunk(cache, d, file.RealPath(), reservedChunk-bytesWritten)
 	}
 
 	newOffset := uploadOffset + bytesWritten
 	w.Header().Set("Upload-Offset", strconv.FormatInt(newOffset, 10))
 
 	if newOffset >= uploadLength {
+		if memCache, ok := cache.(*memoryUploadCache); ok {
+			// Drop the per-upload reservation bookkeeping: the bytes now live
+			// in a finished file and remain charged in the user's counter.
+			memCache.TakeReserved(file.RealPath())
+		}
 		cache.Complete(file.RealPath())
 		_ = d.RunHook(func() error { return nil }, "upload", r.URL.Path, "", d.user)
 	}
@@ -316,8 +402,18 @@ func tusDeleteHandler(cache UploadCache) handleFunc {
 			return http.StatusNotFound, err
 		}
 
+		removedSize := file.Size
 		err = d.user.Fs.RemoveAll(r.URL.Path)
 		if err != nil {
+			return errToStatus(err), err
+		}
+
+		if memCache, ok := cache.(*memoryUploadCache); ok {
+			// Any chunks reserved for this upload are freed; the on-disk size
+			// is what the counter must stop charging.
+			memCache.TakeReserved(file.RealPath())
+		}
+		if err = d.store.Users.ReleaseQuota(d.user, removedSize); err != nil {
 			return errToStatus(err), err
 		}
 

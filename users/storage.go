@@ -29,6 +29,17 @@ type Store interface {
 	SaveProvisioned(user *User, derivedScope bool) error
 	Delete(id interface{}) error
 	LastUpdate(id uint) int64
+	// ReserveQuota atomically reserves delta bytes against the user's quota
+	// and adds them to its accounted usage. delta may be negative to return
+	// previously reserved bytes. It returns ErrQuotaExceeded when the
+	// reservation would push usage past the quota.
+	ReserveQuota(user *User, delta int64) error
+	// ReleaseQuota returns bytes to the user's quota, decreasing the accounted
+	// usage. It never fails on the limit check since it only frees space.
+	ReleaseQuota(user *User, bytes int64) error
+	// EnsureDiskUsage scans the user's scope once and backfills DiskUsage for
+	// users whose counter was never populated. Subsequent calls are a no-op.
+	EnsureDiskUsage(user *User) error
 }
 
 // Storage is a users storage.
@@ -40,13 +51,30 @@ type Storage struct {
 	// provision serializes the scope-collision check and the save of newly
 	// provisioned users, which must not interleave. See SaveProvisioned.
 	provision sync.Mutex
+
+	// quotaMu guards the per-user quota locks below; it is only held while
+	// looking a lock up, never while accounting runs, so one user's upload can
+	// never block another user's.
+	quotaMu sync.Mutex
+	// quotaLocks serializes the check-and-charge of every reservation for a
+	// given user. Concurrent uploads of the same user queue here; different
+	// users take different locks and proceed in parallel.
+	quotaLocks map[uint]*sync.Mutex
+
+	// backfilled records the users whose DiskUsage has already been verified
+	// against the contents of their scope. The map is in-memory on purpose:
+	// a zero counter found on a fresh process means "legacy user, scan once",
+	// while a zero counter after the first reservation means "really empty".
+	backfilled map[uint]bool
 }
 
 // NewStorage creates a users storage from a backend.
 func NewStorage(back StorageBackend) *Storage {
 	return &Storage{
-		back:    back,
-		updated: map[uint]int64{},
+		back:       back,
+		updated:    map[uint]int64{},
+		quotaLocks: map[uint]*sync.Mutex{},
+		backfilled: map[uint]bool{},
 	}
 }
 
